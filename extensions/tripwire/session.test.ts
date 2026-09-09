@@ -1,24 +1,30 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { deriveTripwireSessionId } from "./session.ts";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { isCurrentSession, legacySessionId } from "./session.ts";
 
-test("deriveTripwireSessionId is stable for a Pi session file", () => {
-  assert.equal(
-    deriveTripwireSessionId({ sessionFile: "/tmp/pi-session.jsonl", cwd: "/a" }),
-    deriveTripwireSessionId({ sessionFile: "/tmp/pi-session.jsonl", cwd: "/b" }),
-  );
+test("native session IDs isolate ephemeral sessions and survive reload of the same manager", () => {
+  const first = SessionManager.inMemory("/repo");
+  const second = SessionManager.inMemory("/repo");
+  const marker = { session: first.getSessionId() };
+  assert.equal(isCurrentSession(marker, first.getSessionId()), true);
+  assert.equal(isCurrentSession(marker, second.getSessionId()), false);
+  first.newSession();
+  assert.equal(isCurrentSession(marker, first.getSessionId()), false);
 });
 
-test("deriveTripwireSessionId changes across Pi session files", () => {
-  assert.notEqual(
-    deriveTripwireSessionId({ sessionFile: "/tmp/pi-session-a.jsonl", cwd: "/a" }),
-    deriveTripwireSessionId({ sessionFile: "/tmp/pi-session-b.jsonl", cwd: "/a" }),
-  );
+test("legacy attribution uses only the original persistent-session hash", () => {
+  assert.equal(legacySessionId(undefined), undefined);
+  assert.equal(legacySessionId("/tmp/session.jsonl"), legacySessionId("/tmp/session.jsonl"));
+  assert.notEqual(legacySessionId("/tmp/session.jsonl"), legacySessionId("/tmp/other.jsonl"));
+  assert.equal(isCurrentSession({ legacySession: "old" }, "current", "old"), true);
+  assert.equal(isCurrentSession({ legacySession: "old" }, "current"), false);
 });
 
-test("deriveTripwireSessionId has deterministic fallback for ephemeral sessions", () => {
-  assert.equal(
-    deriveTripwireSessionId({ cwd: "/repo", pid: 123 }),
-    deriveTripwireSessionId({ cwd: "/repo", pid: 123 }),
-  );
+test("foreign or empty native markers veto legacy attribution", () => {
+  for (const session of ["other", ""]) {
+    assert.equal(isCurrentSession({ session, legacySession: "old" }, "current", "old"), false);
+  }
+  assert.equal(isCurrentSession({ session: "" }, ""), false);
+  assert.equal(isCurrentSession(undefined, "current"), false);
 });

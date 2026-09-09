@@ -10,7 +10,10 @@ hugo:1313 node:5173 python:8000
 
 It is meant to answer: “what localhost ports are relevant, and what did Pi start for me?”
 
-Servers started by the agent in this Pi session are highlighted (accent color). Servers you started yourself — either in this project (detected via process cwd) or recognizable dev servers anywhere (`node`, `hugo`, `python`, …) — are shown dimmed instead of hidden, so the footer also answers “what dev servers are already running?”
+Servers spawned by this Pi session's agent shell are highlighted (`accent`). Other relevant servers are shown dimmed instead of hidden, so the footer also answers “what local dev servers are already running?” There are two dimmed tiers, both relevance heuristics rather than proof of who started them:
+
+- `project` — its process's working directory is under the current project (any command).
+- `external` — a recognizable dev-server command (`node`, `hugo`, `python`, …) running elsewhere.
 
 ## Install
 
@@ -29,8 +32,8 @@ pi install git:github.com/wdphoto/pi-tripwire
 Pinned installs are also supported:
 
 ```sh
-pi install npm:pi-tripwire@0.0.7
-pi install git:github.com/wdphoto/pi-tripwire@v0.0.7
+pi install npm:pi-tripwire@0.0.8
+pi install git:github.com/wdphoto/pi-tripwire@v0.0.8
 ```
 
 Then restart Pi or run:
@@ -71,14 +74,14 @@ After editing the local checkout, run `/reload` in Pi.
 
 ## Compatibility
 
-This revision is checked against Pi 0.84.1 and Node.js 22.19 or newer. macOS uses `lsof`; Linux combines `lsof` and `ss` results when available. Windows listener discovery is not yet supported. Process visibility and attribution remain subject to operating-system permissions.
+This revision is checked against Pi 0.84.1 and Node.js 22.19 or newer. macOS uses `lsof`; Linux combines `lsof` and `ss` results when available. Windows listener discovery is not yet supported. Process visibility and attribution remain subject to operating-system permissions; especially, reading a process's environment is best-effort on macOS and can be limited by permissions.
 
 ## Notes
 
-Tripwire shows servers spawned by Pi agent shell commands in `accent`. Relevant servers you started yourself are shown dimmed when they are in the current project or match a known dev-server command such as `node`, `hugo`, or `python`.
+Tripwire shows servers spawned by Pi agent shell commands in `accent`. Other relevant servers are shown dimmed when they run under the current project's working directory (any command) or match a known dev-server command such as `node`, `hugo`, or `python` when not under the project. Both dimmed tiers are relevance heuristics, not proof of user ownership.
 
-The dimmed project/external tiers are relevance heuristics, not proof of user ownership. Tripwire tags Pi-spawned bash child processes with small `PI_TRIPWIRE_*` environment markers for attribution, and uses scoped process ancestry as a best-effort fallback.
+Attribution does not wrap or replace Pi's built-in `bash`/`powershell`. Pi injects a native `PI_SESSION_ID` environment marker into commands its agent shell spawns (user `!`/`!!` commands are not tagged by Pi, though they may inherit the environment from the parent Pi process), and Tripwire reads it from listening processes to decide the `accent` tier. Your configured shell (`shellPath`), command prefix, and Pi's own `PI_*` environment are never touched or mutated. Legacy `PI_TRIPWIRE_*` markers from older Tripwire versions are honored only when the native marker is absent.
 
-If another extension already replaces Pi's `bash` tool, Tripwire leaves it untouched and disables command attribution rather than modifying visible command text.
+If another extension replaces Pi's `bash` tool in a way that drops the environment injection, Tripwire fails closed (no `accent` tier) rather than guessing; it never changes visible command text.
 
-Tripwire only observes. It does not stop processes, restart them, or open browsers.
+Tripwire only observes. It does not stop processes, restart them, or open browsers, and it never sends full command lines or process environments to the model.

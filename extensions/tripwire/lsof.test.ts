@@ -1,47 +1,48 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { parseLsofListeners, scanResultFromLsofError } from "./lsof.ts";
+import { lsofResult, parseLsofListeners } from "./lsof.ts";
 
-test("parseLsofListeners parses common lsof LISTEN rows", () => {
-  const output = `COMMAND   PID USER   FD   TYPE DEVICE SIZE/OFF NODE NAME
-hugo    12345 will   10u  IPv4 0xabc      0t0  TCP 127.0.0.1:1313 (LISTEN)
-node    12346 will   20u  IPv6 0xdef      0t0  TCP *:5173 (LISTEN)
-Python  12347 will    5u  IPv6 0xdef      0t0  TCP [::1]:8000 (LISTEN)
-ruby    12348 will    6u  IPv4 0xaaa      0t0  TCP localhost:4567 (LISTEN)
-`;
+const fixture = "p12345\nchugo\nf10\nn127.0.0.1:1313\np12346\ncdevelopment-server\nf20\nn*:5173\nf21\nn[::1]:5173\np12347\ncPython3.13\nf5\nn[::1]:8000\n";
 
-  assert.deepEqual(parseLsofListeners(output), [
-    { pid: 12345, command: "hugo", host: "127.0.0.1", port: 1313, protocol: "tcp" },
-    { pid: 12346, command: "node", host: "*", port: 5173, protocol: "tcp" },
-    { pid: 12347, command: "Python", host: "[::1]", port: 8000, protocol: "tcp" },
-    { pid: 12348, command: "ruby", host: "localhost", port: 4567, protocol: "tcp" },
+test("lsof field output preserves long command names and multiple sockets", () => {
+  assert.deepEqual(parseLsofListeners(fixture).map((entry) => [entry.pid, entry.command, entry.host, entry.port]), [
+    [12345, "hugo", "127.0.0.1", 1313], [12346, "development-server", "*", 5173],
+    [12346, "development-server", "::1", 5173], [12347, "Python3.13", "::1", 8000],
   ]);
 });
 
-test("scanResultFromLsofError treats lsof's no-match exit as a successful empty scan", () => {
-  assert.deepEqual(scanResultFromLsofError({ code: 1, stdout: "", stderr: "" }), {
-    listeners: [],
-    ok: true,
-  });
+test("lsof skips malformed or incomplete process records", () => {
+  assert.deepEqual(parseLsofListeners("p1junk\ncnode\nn127.0.0.1:80\np2\nn127.0.0.1:90\np3\ncnode\nnjunk\n"), []);
 });
 
-test("scanResultFromLsofError preserves real failures and missing-tool capability", () => {
-  assert.deepEqual(scanResultFromLsofError({ code: 1, stdout: "", stderr: "permission denied" }), {
-    listeners: [],
-    ok: false,
-  });
-  assert.deepEqual(scanResultFromLsofError({ code: "ENOENT" }), {
-    listeners: [],
-    ok: false,
-    unavailable: true,
-  });
+test("lsof distinguishes complete empty, missing tools, failures, and partial stdout", () => {
+  for (const code of [0, 1]) assert.equal(lsofResult({ code, stdout: "", stderr: "" }).status, "complete");
+  assert.equal(lsofResult({ code: "ENOENT", stdout: "", stderr: "" }).status, "unavailable");
+  assert.equal(lsofResult({ code: 1, stdout: "", stderr: "permission denied" }).status, "failed");
+  const partial = lsofResult({ code: 1, stdout: fixture, stderr: "process vanished" });
+  assert.equal(partial.status, "partial");
+  assert.equal(partial.listeners.length, 4);
+  assert.equal(lsofResult({ code: 0, stdout: "p1\ncnode\nnunrecognized\n", stderr: "" }).status, "partial");
 });
 
-test("parseLsofListeners ignores non-listener junk", () => {
-  const output = `COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME
-node 22 will 1u IPv4 0xabc 0t0 TCP 127.0.0.1:5173->127.0.0.1:60000 (ESTABLISHED)
-nope nope nope
-`;
+test("lsof rejects nonempty unrecognized or address-less output as partial, not complete", () => {
+  // Alien/malformed stdout must never be mistaken for a complete empty inventory.
+  for (const stdout of ["unsupported output\n", "p1\ncnode\n", "p1\ncnode\nnunrecognized\n", "\u0000binary\n"]) {
+    assert.equal(lsofResult({ code: 0, stdout, stderr: "" }).status, "partial", JSON.stringify(stdout));
+  }
+});
 
-  assert.deepEqual(parseLsofListeners(output), []);
+test("lsof reports a healthy multi-record, multi-socket inventory as complete", () => {
+  const result = lsofResult({ code: 0, stdout: fixture, stderr: "" });
+  assert.equal(result.status, "complete");
+  assert.equal(result.listeners.length, 4);
+});
+
+test("lsof keeps good listeners but marks a good record with an incomplete tail as partial", () => {
+  const good = "p101\ncnode\nf1\nn127.0.0.1:5173\n";
+  for (const tail of ["p202\nccustom\nf2\n", "f2\n", "pbad\nccustom\n"]) {
+    const result = lsofResult({ code: 0, stdout: good + tail, stderr: "" });
+    assert.equal(result.status, "partial", JSON.stringify(tail));
+    assert.deepEqual(result.listeners.map((entry) => [entry.pid, entry.port]), [[101, 5173]]);
+  }
 });

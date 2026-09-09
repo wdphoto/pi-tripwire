@@ -1,140 +1,53 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { classifyListeners, isLocalHost, isUnderPath, labelForCommand } from "./classify.ts";
+import { classifyListeners, isUnderPath, labelForCommand } from "./classify.ts";
 import type { RawListener, TripwireMarker } from "./types.ts";
 
-test("labelForCommand normalizes common command names", () => {
-  assert.equal(labelForCommand("/usr/bin/python3"), "python");
+const defaults = {
+  sessionId: "current", projectRoot: "/repo", cwds: new Map<number, string>(),
+  markers: new Map<number, TripwireMarker>(), includeProjectListeners: false, includeExternalListeners: false,
+};
+const listener = (pid: number, command = "custom", port = 8000): RawListener => ({ pid, command, port, host: "127.0.0.1", protocol: "tcp" });
+
+test("labels normalize paths, case and versioned Python names", () => {
+  for (const command of ["/usr/bin/python3", "Python", "python3.13", "python2.7"]) assert.equal(labelForCommand(command), "python");
   assert.equal(labelForCommand("Hugo"), "hugo");
+  assert.equal(labelForCommand("python-wrapper"), "python-wrapper");
 });
 
-test("isLocalHost accepts loopback and wildcard binds", () => {
-  assert.equal(isLocalHost(undefined), true);
-  assert.equal(isLocalHost("127.0.0.1"), true);
-  assert.equal(isLocalHost("127.1.2.3"), true);
-  assert.equal(isLocalHost("::1"), true);
-  assert.equal(isLocalHost("[::1]"), true);
-  assert.equal(isLocalHost("::ffff:127.0.0.1"), true);
-  assert.equal(isLocalHost("0.0.0.0"), true);
-  assert.equal(isLocalHost("*"), true);
-  assert.equal(isLocalHost("192.168.1.20"), false);
-  assert.equal(isLocalHost("127.not-an-ip"), false);
-});
-
-test("isUnderPath matches the root and its descendants", () => {
-  assert.equal(isUnderPath("/repo", "/repo"), true);
-  assert.equal(isUnderPath("/repo/site", "/repo"), true);
-  assert.equal(isUnderPath("/repo-other", "/repo"), false);
-  assert.equal(isUnderPath("/other", "/repo"), false);
-  assert.equal(isUnderPath("/repo", "/repo/"), true);
+test("project paths require absolute segment boundaries and normalize dot segments", () => {
+  for (const path of ["/repo", "/repo/site", "/repo/site/../app"]) assert.equal(isUnderPath(path, "/repo/"), true);
+  for (const path of ["/repo-other", "/repo/../other", "repo/app"]) assert.equal(isUnderPath(path, "/repo"), false);
   assert.equal(isUnderPath("/repo", ""), false);
+  assert.equal(isUnderPath("relative", "/"), false);
+  assert.equal(isUnderPath("/repo", "/"), true);
 });
 
-test("classifyListeners keeps only current-session agent listeners", () => {
-  const listeners: RawListener[] = [
-    { pid: 1, command: "hugo", port: 1313, protocol: "tcp" },
-    { pid: 2, command: "node", port: 5173, protocol: "tcp" },
-    { pid: 3, command: "python3", port: 8000, protocol: "tcp" },
-    { pid: 4, command: "ruby", port: 4567, protocol: "tcp" },
-    { pid: 5, command: "node", host: "192.168.1.20", port: 3000, protocol: "tcp" },
-  ];
-  const markers = new Map<number, TripwireMarker>([
-    [1, { session: "current", actor: "agent" }],
-    [2, { session: "other", actor: "agent" }],
-    [5, { session: "current", actor: "agent" }],
-  ]);
-
+test("only matching session markers prove agent attribution, never a bare Pi descendant", () => {
   const tracked = classifyListeners({
-    listeners,
-    markers,
-    ancestryPids: new Set([3]),
-    sessionId: "current",
+    ...defaults,
+    listeners: [listener(1), listener(2), listener(3), { ...listener(4), host: "192.168.1.20" }],
+    markers: new Map([[1, { session: "current" }], [2, { session: "other" }], [4, { session: "current" }]]),
   });
-
-  assert.deepEqual(
-    tracked.map((entry) => ({ label: entry.label, port: entry.port, origin: entry.origin, source: entry.source })),
-    [
-      { label: "hugo", port: 1313, origin: "agent", source: "env" },
-      { label: "python", port: 8000, origin: "agent", source: "ancestry" },
-    ],
-  );
+  assert.deepEqual(tracked.map((entry) => [entry.pid, entry.origin]), [[1, "agent"]]);
 });
 
-test("classifyListeners marks project listeners by process cwd", () => {
-  const listeners: RawListener[] = [
-    { pid: 1, command: "hugo", port: 1313, protocol: "tcp" },
-    { pid: 2, command: "hugo", port: 1314, protocol: "tcp" },
-    { pid: 3, command: "unknownthing", port: 9999, protocol: "tcp" },
-  ];
-
+test("project/external relevance is independent of agent attribution", () => {
   const tracked = classifyListeners({
-    listeners,
-    markers: new Map(),
-    sessionId: "current",
-    projectRoot: "/repo",
-    cwds: new Map([
-      [1, "/repo/site"],
-      [2, "/elsewhere"],
-      [3, "/repo"],
-    ]),
-    includeProjectListeners: true,
-    includeExternalListeners: false,
+    ...defaults, includeProjectListeners: true, includeExternalListeners: true,
+    listeners: [listener(1, "unknown", 9000), listener(2, "python3.13", 8000), listener(3, "Discord", 7000)],
+    cwds: new Map([[1, "/repo/app"], [2, "/elsewhere"], [3, "/repo-other"]]),
   });
-
-  assert.deepEqual(
-    tracked.map((entry) => ({ label: entry.label, port: entry.port, origin: entry.origin, source: entry.source })),
-    [
-      { label: "hugo", port: 1313, origin: "project", source: "cwd" },
-      { label: "unknownthing", port: 9999, origin: "project", source: "cwd" },
-    ],
-  );
+  assert.deepEqual(tracked.map((entry) => [entry.label, entry.origin]), [["unknown", "project"], ["python", "external"]]);
 });
 
-test("classifyListeners marks external dev servers by command name", () => {
-  const listeners: RawListener[] = [
-    { pid: 1, command: "hugo", port: 1313, protocol: "tcp" },
-    { pid: 2, command: "Discord", port: 6463, protocol: "tcp" },
-  ];
-
-  const tracked = classifyListeners({
-    listeners,
-    markers: new Map(),
-    sessionId: "current",
-    includeProjectListeners: false,
-    includeExternalListeners: true,
-  });
-
-  assert.deepEqual(
-    tracked.map((entry) => ({ label: entry.label, port: entry.port, origin: entry.origin, source: entry.source })),
-    [{ label: "hugo", port: 1313, origin: "external", source: "dev-command" }],
-  );
-});
-
-test("agent attribution wins over project/external and sorts first", () => {
-  const listeners: RawListener[] = [
-    { pid: 1, command: "hugo", port: 1313, protocol: "tcp" },
-    { pid: 2, command: "hugo", port: 1313, protocol: "tcp" },
-    { pid: 3, command: "node", port: 5173, protocol: "tcp" },
-  ];
-
-  const tracked = classifyListeners({
-    listeners,
-    markers: new Map([[2, { session: "current", actor: "agent" }]]),
-    sessionId: "current",
-    projectRoot: "/repo",
-    cwds: new Map([
-      [1, "/repo"],
-      [2, "/repo"],
-    ]),
-    includeProjectListeners: true,
-    includeExternalListeners: true,
-  });
-
-  assert.deepEqual(
-    tracked.map((entry) => ({ pid: entry.pid, label: entry.label, port: entry.port, origin: entry.origin })),
-    [
-      { pid: 2, label: "hugo", port: 1313, origin: "agent" },
-      { pid: 3, label: "node", port: 5173, origin: "external" },
-    ],
-  );
+test("agent wins shared label:port duplicates in either order", () => {
+  const listeners = [listener(1, "node"), listener(2, "node"), listener(3, "node", 9000)];
+  for (const ordered of [listeners, [...listeners].reverse()]) {
+    const tracked = classifyListeners({
+      ...defaults, listeners: ordered, includeProjectListeners: true, includeExternalListeners: true,
+      markers: new Map([[2, { session: "current" }]]), cwds: new Map([[1, "/repo"]]),
+    });
+    assert.deepEqual(tracked.map((entry) => [entry.pid, entry.origin]), [[2, "agent"], [3, "external"]]);
+  }
 });

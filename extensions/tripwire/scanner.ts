@@ -4,72 +4,46 @@ import type { RawListener, TripwireConfig } from "./types.ts";
 
 export type ScanResult = {
   listeners: RawListener[];
-  ok: boolean;
-  unavailable?: boolean;
+  status: "complete" | "partial" | "failed" | "unavailable";
 };
 
 export interface ListenerScanner {
-  scan(signal?: AbortSignal): Promise<RawListener[]>;
-  scanResult?(signal?: AbortSignal): Promise<ScanResult>;
+  scan(signal?: AbortSignal): Promise<ScanResult>;
 }
 
-export function scanResultFromListeners(listeners: RawListener[]): ScanResult {
-  return { listeners, ok: true };
-}
-
-export function dedupeListeners(listeners: RawListener[]): RawListener[] {
-  const seen = new Set<string>();
-  const deduped: RawListener[] = [];
-
-  for (const listener of listeners) {
-    const key = [listener.pid, listener.protocol, listener.host ?? "", listener.port].join(":");
-    if (seen.has(key)) continue;
-    seen.add(key);
-    deduped.push(listener);
+export function mergeScans(results: ScanResult[]): ScanResult {
+  const available = results.filter((result) => result.status !== "unavailable");
+  const listeners = new Map<string, RawListener>();
+  for (const result of available) {
+    for (const listener of result.listeners) {
+      const key = `${listener.pid}:${listener.host}:${listener.port}`;
+      if (!listeners.has(key)) listeners.set(key, listener);
+    }
   }
-
-  return deduped;
+  return {
+    listeners: [...listeners.values()],
+    status: available.length === 0 ? "unavailable" :
+      available.every((result) => result.status === "complete") ? "complete" :
+      available.some((result) => result.status !== "failed") ? "partial" : "failed",
+  };
 }
 
 export class DefaultListenerScanner implements ListenerScanner {
-  private readonly lsof: ListenerScanner;
-  private readonly ss: ListenerScanner | undefined;
+  private readonly adapters: ListenerScanner[];
 
-  constructor(
-    config: Pick<TripwireConfig, "scanTimeoutMs">,
-    scanners?: { lsof?: ListenerScanner; ss?: ListenerScanner },
-  ) {
-    this.lsof = scanners?.lsof ?? new LsofScanner(config);
-    this.ss = scanners?.ss ?? (process.platform === "linux" ? new SsScanner(config) : undefined);
+  constructor(config: Pick<TripwireConfig, "scanTimeoutMs">, adapters?: ListenerScanner[]) {
+    this.adapters = adapters ?? (process.platform === "linux"
+      ? [new LsofScanner(config), new SsScanner(config)]
+      : process.platform === "darwin" ? [new LsofScanner(config)] : []);
   }
 
-  async scan(signal?: AbortSignal): Promise<RawListener[]> {
-    return (await this.scanResult(signal)).listeners;
-  }
-
-  async scanResult(signal?: AbortSignal): Promise<ScanResult> {
-    if (!this.ss) return readScanner(this.lsof, signal);
-
-    const [lsof, ss] = await Promise.all([
-      readScanner(this.lsof, signal),
-      readScanner(this.ss, signal),
-    ]);
-    const ok = lsof.ok || ss.ok;
-    const unavailable = Boolean(lsof.unavailable && ss.unavailable);
-    return {
-      listeners: dedupeListeners([...lsof.listeners, ...ss.listeners]),
-      ok,
-      ...(unavailable ? { unavailable } : {}),
-    };
-  }
-}
-
-async function readScanner(scanner: ListenerScanner, signal?: AbortSignal): Promise<ScanResult> {
-  try {
-    return scanner.scanResult
-      ? await scanner.scanResult(signal)
-      : scanResultFromListeners(await scanner.scan(signal));
-  } catch {
-    return { listeners: [], ok: false };
+  async scan(signal?: AbortSignal): Promise<ScanResult> {
+    return mergeScans(await Promise.all(this.adapters.map(async (adapter): Promise<ScanResult> => {
+      try {
+        return await adapter.scan(signal);
+      } catch {
+        return { listeners: [], status: "failed" };
+      }
+    })));
   }
 }

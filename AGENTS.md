@@ -14,7 +14,7 @@ hugo:1313 node:5173 python:8000
 
 ## Product principles
 
-- **Signal over surveillance.** Agent-spawned listeners (this Pi session) render in `accent`. Human-started listeners are shown too, dimmed: `project` origin (process cwd under `ctx.cwd`, any command) and `external` origin (other cwd, command in `DEV_COMMANDS`). Non-dev system listeners stay hidden.
+- **Signal over surveillance.** Agent-spawned listeners (this Pi session) render in `accent`. Other relevant listeners are shown too, dimmed: `project` origin (process cwd under `ctx.cwd`, any command) and `external` origin (other cwd, command in `DEV_COMMANDS`). These are relevance heuristics, not proof of human ownership; non-dev system listeners stay hidden.
 - **Default footer stays sacred.** Prefer `ctx.ui.setStatus("tripwire", ...)`; do not replace Pi’s whole footer with `setFooter()` unless we have a strong reason.
 - **Invisible when quiet.** If nothing relevant is listening, clear the status entirely.
 - **Read-only observer.** Tripwire never kills processes, opens network connections, or changes project files as part of scanning.
@@ -40,18 +40,18 @@ hugo:1313 node:5173 python:8000
 Current approach:
 
 1. On `session_start`, derive a stable session id and reset session-owned state.
-2. Track Pi-launched shell activity from the `tool_call` / `tool_result` lifecycle.
-3. Use a hidden env marker for attribution. `PI_TRIPWIRE_SESSION` should be derived from Pi's session file so `/reload` does not orphan already-running servers:
-   - `PI_TRIPWIRE_SESSION`
-   - `PI_TRIPWIRE_ACTOR=agent`
-   - Do not include cwd in the marker.
-   - If another extension owns `bash`, fail closed; do not mutate visible commands.
+2. Track Pi-launched shell activity from the `tool_call` / `tool_result` lifecycle to schedule refreshes.
+3. Attribute via Pi's native `PI_SESSION_ID` env. Do **not** replace or wrap the built-in `bash`/`powershell` tools: real Pi injects `PI_SESSION_ID`/`PI_SESSION_FILE`/`PI_PROVIDER`/`PI_MODEL`/`PI_REASONING_LEVEL` into agent-spawned commands (user `!`/`!!` commands are not tagged by Pi, though their children may inherit the parent Pi process's environment), so configured `commandPrefix`/`shellPath` and the execution context stay untouched.
+   - The native marker is authoritative: a present foreign or empty `PI_SESSION_ID` always wins.
+   - Legacy `PI_TRIPWIRE_SESSION` + `PI_TRIPWIRE_ACTOR=agent` compatibility is derived from the session file hash and used **only** when the native marker is absent. Never include cwd in a marker.
+   - If another extension owns `bash` and drops the env injection, attribution fails closed (no `agent` tier); never guess.
 4. Scan listeners periodically and after bash tool calls/results using a small cross-platform adapter:
-   - Use `lsof` where available.
-   - Add `ss`/Linux fallback instead of making Tripwire feel macOS-specific.
-5. `agent` origin requires current-session marker attribution or scoped ancestry from the current Pi process. This is the only tier that proves Pi spawned it.
-6. `project` origin detects listeners whose process cwd is under current `ctx.cwd` (via `cwd.ts`: `/proc/<pid>/cwd` on Linux, batched `lsof -a -p <pids> -d cwd -Fn` elsewhere). `external` origin catches remaining localhost listeners whose label is in `DEV_COMMANDS`. Both render in `dim`; agent renders in `accent`. Agent attribution always wins over project/external for the same `label:port`.
-7. Render compact labels as `<process>:<port>` in the footer, with no visible `Tripwire` prefix. Origin is conveyed by color only, never `@project`-style text.
+   - `lsof` field output (`-Fpcfn`) on macOS; `ss -H -ltnp` on Linux (parses every owner of a shared socket).
+   - `scan()` returns `{ listeners, status: complete | partial | failed | unavailable }`; malformed/unrecognized adapter output is `partial`, never `complete`.
+5. `agent` origin requires the current-session native marker (or, when absent, the legacy file-derived hash). No ancestry. This is the only tier that proves Pi spawned it.
+6. `project` origin detects listeners whose process cwd is under current `ctx.cwd` (via `cwd.ts`: `/proc/<pid>/cwd` on Linux, batched `lsof -a -p <pids> -d cwd -Fn` elsewhere, realpath-canonicalized). `external` origin catches remaining localhost listeners whose label is in `DEV_COMMANDS`. Both render in `dim`; agent renders in `accent`. Agent attribution always wins over project/external for the same `label:port`.
+7. Metadata reads are batched 32 PIDs per batch (no first-64 cap) and share one deadline. Recent `partial`/`failed` observations are kept with a 30s stale TTL; every awaited adapter/metadata call is raced against the session deadline so never-settling work cannot wedge the refresh loop.
+8. Render compact labels as `<process>:<port>` in the footer, with no visible `Tripwire` prefix. Origin is conveyed by color only, never `@project`-style text. Width-safe via Pi TUI utilities; no speculative HTTP/OSC8 links (a TCP listener is not proof of HTTP).
 
 ## Code shape
 
@@ -66,14 +66,15 @@ extensions/
     lsof.ts         # macOS/POSIX listener execution + parser
     ss.ts           # Linux listener fallback + parser
     cwd.ts          # per-process cwd lookup (lsof -Fn / /proc) + parser
-    env.ts          # per-process Tripwire marker lookup + parser
-    ancestry.ts     # scoped process-parent parsing and lookup
-    session.ts      # stable session-id derivation
+    env.ts          # per-process native/legacy marker lookup + parser
+    session.ts      # native/legacy session-id matching
     classify.ts     # origin (agent/project/external) rules and label heuristics
-    format.ts       # footer/status formatting, colors, and links
+    format.ts       # footer/status formatting and colors (width-safe, no links)
     config.ts       # defaults and known dev commands
     types.ts        # shared types
-    *.test.ts       # unit, runtime, and opt-in integration coverage
+    process.ts      # bounded subprocess + batched metadata helpers
+    address.ts      # host/port normalization and localhost classification
+    *.test.ts       # unit, runtime, and opt-in real-host integration coverage
 ```
 
 ## Development expectations

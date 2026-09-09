@@ -1,99 +1,57 @@
-import { execFile } from "node:child_process";
-import { readlink } from "node:fs/promises";
-import { promisify } from "node:util";
+import { readlink, realpath } from "node:fs/promises";
+import { readPidBatches, runProcess } from "./process.ts";
 
-const execFileAsync = promisify(execFile);
-
-const MAX_CWD_PIDS = 64;
-
-/**
- * Parse `lsof -a -p <pids> -d cwd -Fn` field output into pid -> cwd.
- *
- * Output shape per process:
- *   p<pid>
- *   fcwd
- *   n<path>
- */
+/** Parse `lsof -a -p <pids> -d cwd -Fn` into pid -> cwd. */
 export function parseLsofCwdOutput(output: string): Map<number, string> {
   const cwds = new Map<number, string>();
-  let currentPid: number | undefined;
+  let pid = 0;
   let inCwdRecord = false;
-
   for (const line of output.split("\n")) {
     if (line.startsWith("p")) {
-      const pid = Number.parseInt(line.slice(1), 10);
-      currentPid = Number.isInteger(pid) && pid > 0 ? pid : undefined;
+      pid = Number(line.slice(1));
       inCwdRecord = false;
-      continue;
+    } else if (line.startsWith("f")) {
+      inCwdRecord = line === "fcwd";
+    } else if (inCwdRecord && line.startsWith("n") && Number.isInteger(pid) && pid > 0 && line.length > 1) {
+      cwds.set(pid, line.slice(1));
     }
-    if (line === "fcwd") {
-      inCwdRecord = true;
-      continue;
-    }
-    if (line.startsWith("f")) {
-      inCwdRecord = false;
-      continue;
-    }
-    if (inCwdRecord && line.startsWith("n") && currentPid !== undefined && !cwds.has(currentPid)) {
-      const path = line.slice(1);
-      if (path) cwds.set(currentPid, path);
-    }
-  }
-
-  return cwds;
-}
-
-async function readProcessCwdsViaProc(pids: number[], signal?: AbortSignal): Promise<Map<number, string>> {
-  const entries = await Promise.all(
-    pids.map(async (pid): Promise<readonly [number, string] | undefined> => {
-      if (signal?.aborted) return undefined;
-      try {
-        const cwd = await readlink(`/proc/${pid}/cwd`);
-        return cwd ? ([pid, cwd] as const) : undefined;
-      } catch {
-        return undefined;
-      }
-    }),
-  );
-
-  const cwds = new Map<number, string>();
-  for (const entry of entries) {
-    if (entry) cwds.set(entry[0], entry[1]);
   }
   return cwds;
 }
 
-async function readProcessCwdsViaLsof(
-  pids: number[],
-  timeoutMs: number,
-  signal?: AbortSignal,
-): Promise<Map<number, string>> {
-  try {
-    const { stdout } = await execFileAsync("lsof", ["-a", "-p", pids.join(","), "-d", "cwd", "-Fn"], {
-      timeout: timeoutMs,
-      maxBuffer: 256 * 1024,
-      ...(signal ? { signal } : {}),
-    });
-    return parseLsofCwdOutput(stdout);
-  } catch (error) {
-    // lsof exits non-zero when a pid vanished mid-scan; it may still emit
-    // partial field output on stdout, which is better than nothing.
-    const stdout = (error as { stdout?: string }).stdout;
-    if (typeof stdout === "string" && stdout) return parseLsofCwdOutput(stdout);
-    return new Map();
-  }
+export async function canonicalizeCwds(cwds: Map<number, string>, signal?: AbortSignal): Promise<Map<number, string>> {
+  const result = new Map<number, string>();
+  await Promise.all([...cwds].map(async ([pid, cwd]) => {
+    if (signal?.aborted) return;
+    try {
+      const path = await realpath(cwd);
+      if (!signal?.aborted) result.set(pid, path);
+    } catch {
+      // Exited/deleted/inaccessible cwd: do not guess project membership.
+    }
+  }));
+  return result;
 }
 
-/** Best-effort cwd lookup for listener processes. Missing pids are simply absent. */
-export async function readProcessCwds(
-  pids: number[],
-  timeoutMs = 1_000,
-  signal?: AbortSignal,
-): Promise<Map<number, string>> {
-  const unique = [...new Set(pids)].filter((pid) => Number.isInteger(pid) && pid > 0).slice(0, MAX_CWD_PIDS);
-  if (unique.length === 0) return new Map();
-
-  if (signal?.aborted) return new Map();
-  if (process.platform === "linux") return readProcessCwdsViaProc(unique, signal);
-  return readProcessCwdsViaLsof(unique, timeoutMs, signal);
+/** Bound lookup concurrency without dropping processes after the first batch. */
+export async function readProcessCwds(pids: number[], signal?: AbortSignal): Promise<Map<number, string>> {
+  if (process.platform !== "linux" && process.platform !== "darwin") return new Map();
+  return readPidBatches(pids, async (batch) => {
+    let cwds: Map<number, string>;
+    if (process.platform === "linux") {
+      cwds = new Map(await Promise.all(batch.map(async (pid): Promise<[number, string]> => {
+        try {
+          return [pid, await readlink(`/proc/${pid}/cwd`)];
+        } catch {
+          return [pid, ""];
+        }
+      })));
+      for (const [pid, cwd] of cwds) if (!cwd) cwds.delete(pid);
+    } else {
+      const output = await runProcess("lsof", ["-a", "-p", batch.join(","), "-d", "cwd", "-Fn"], signal);
+      // A disappearing PID may cause a nonzero exit with useful partial stdout.
+      cwds = parseLsofCwdOutput(output.stdout);
+    }
+    return canonicalizeCwds(cwds, signal);
+  }, signal);
 }

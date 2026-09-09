@@ -1,80 +1,55 @@
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
+import { parseAddressPort } from "./address.ts";
+import { runProcess, type ProcessOutput } from "./process.ts";
 import type { ScanResult } from "./scanner.ts";
 import type { RawListener, TripwireConfig } from "./types.ts";
 
-const execFileAsync = promisify(execFile);
+// ("name",pid=123,fd=7) owner tuples as emitted in the `users:` field.
+const OWNER_TUPLE = /\("([^"\n]+)",pid=(\d+),fd=\d+\)/g;
 
-function parseAddressPort(value: string): { host?: string; port: number } | undefined {
-  const bracketed = value.match(/^\[(.*)\]:(\d+)$/);
-  if (bracketed) {
-    const port = Number.parseInt(bracketed[2] ?? "", 10);
-    if (!Number.isInteger(port) || port <= 0 || port > 65_535) return undefined;
-    const host = bracketed[1];
-    return { ...(host ? { host } : {}), port };
-  }
-
-  const index = value.lastIndexOf(":");
-  if (index <= 0) return undefined;
-
-  const host = value.slice(0, index);
-  const port = Number.parseInt(value.slice(index + 1), 10);
-  if (!Number.isInteger(port) || port <= 0 || port > 65_535) return undefined;
-
-  return { ...(host ? { host } : {}), port };
-}
-
-export function parseSsListeners(output: string): RawListener[] {
+export function ssResult(output: ProcessOutput): ScanResult {
   const listeners: RawListener[] = [];
-
-  for (const line of output.split("\n")) {
-    const trimmed = line.trim();
-    if (!trimmed || !trimmed.startsWith("LISTEN")) continue;
-
-    const fields = trimmed.split(/\s+/);
-    const localAddress = fields[3];
-    if (!localAddress) continue;
-
-    const address = parseAddressPort(localAddress);
-    if (!address) continue;
-
-    const user = trimmed.match(/users:\(\("([^"]+)",pid=(\d+),fd=\d+\)/);
-    if (!user) continue;
-
-    const command = user[1];
-    const pid = Number.parseInt(user[2] ?? "", 10);
-    if (!command || !Number.isInteger(pid) || pid <= 0) continue;
-
-    listeners.push({
-      pid,
-      command,
-      port: address.port,
-      ...(address.host ? { host: address.host } : {}),
-      protocol: "tcp",
-    });
+  let partial = Boolean(output.stderr);
+  for (const line of output.stdout.split("\n")) {
+    if (!line.trim()) continue;
+    const fields = line.trim().split(/\s+/);
+    const address = fields[0] === "LISTEN" ? parseAddressPort(fields[3] ?? "") : undefined;
+    const owners = [...line.matchAll(OWNER_TUPLE)];
+    if (!address || owners.length === 0) {
+      partial = true;
+      continue;
+    }
+    // Replace every valid owner tuple with a fixed token, then the whole users:
+    // field must collapse to exactly a well-formed, comma-separated sequence
+    // inside a closed wrapper. Any residual text (malformed/truncated owner,
+    // missing close or `users:` label, broken ordering) marks the row partial
+    // while the valid owners are still kept.
+    const usersAt = line.indexOf("users:(");
+    if (usersAt === -1) {
+      partial = true;
+    } else {
+      const tail = line.slice(usersAt).replace(OWNER_TUPLE, "@");
+      if (!/^users:\(@(?:,@)*\)$/.test(tail.trim())) partial = true;
+    }
+    for (const owner of owners) {
+      const pid = Number(owner[2]);
+      if (Number.isInteger(pid) && pid > 0) {
+        listeners.push({ pid, command: owner[1]!, ...address, protocol: "tcp" });
+      } else {
+        partial = true;
+      }
+    }
   }
-
-  return listeners;
+  return {
+    listeners,
+    status: output.code === 0 ? (partial ? "partial" : "complete") : listeners.length ? "partial" :
+      output.code === "ENOENT" ? "unavailable" : "failed",
+  };
 }
 
 export class SsScanner {
   constructor(private readonly config: Pick<TripwireConfig, "scanTimeoutMs">) {}
 
-  async scan(signal?: AbortSignal): Promise<RawListener[]> {
-    return (await this.scanResult(signal)).listeners;
-  }
-
-  async scanResult(signal?: AbortSignal): Promise<ScanResult> {
-    try {
-      const { stdout } = await execFileAsync("ss", ["-H", "-ltnp"], {
-        timeout: this.config.scanTimeoutMs,
-        maxBuffer: 1024 * 1024,
-        ...(signal ? { signal } : {}),
-      });
-      return { listeners: parseSsListeners(stdout), ok: true };
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      return { listeners: [], ok: false, ...(code === "ENOENT" ? { unavailable: true } : {}) };
-    }
+  async scan(signal?: AbortSignal): Promise<ScanResult> {
+    return ssResult(await runProcess("ss", ["-H", "-ltnp"], signal, this.config.scanTimeoutMs));
   }
 }

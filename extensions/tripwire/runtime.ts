@@ -1,277 +1,167 @@
 import { realpathSync } from "node:fs";
-import type { ExtensionAPI, ExtensionContext, SourceInfo, ToolCallEvent, ToolResultEvent } from "@earendil-works/pi-coding-agent";
-import { createBashTool } from "@earendil-works/pi-coding-agent";
-import { readDescendantListeners } from "./ancestry.ts";
-import { classifyListeners, isLocalHost } from "./classify.ts";
-import { DEFAULT_CONFIG, TRIPWIRE_ENV } from "./config.ts";
+import type { ExtensionContext, ToolCallEvent, ToolResultEvent } from "@earendil-works/pi-coding-agent";
+import { isLocalHost } from "./address.ts";
+import { classifyListeners, compareListeners } from "./classify.ts";
+import { DEFAULT_CONFIG } from "./config.ts";
 import { readProcessCwds } from "./cwd.ts";
-import { readTripwireMarker } from "./env.ts";
+import { readTripwireMarkers } from "./env.ts";
 import { formatFooterStatus } from "./format.ts";
-import { DefaultListenerScanner, type ListenerScanner, type ScanResult } from "./scanner.ts";
-import { deriveTripwireSessionId } from "./session.ts";
-import type { TripwireConfig, TripwireMarker } from "./types.ts";
+import { DefaultListenerScanner, type ListenerScanner } from "./scanner.ts";
+import { isCurrentSession, legacySessionId } from "./session.ts";
+import type { TrackedListener, TripwireConfig } from "./types.ts";
 
-type MarkerReader = (pid: number, signal?: AbortSignal) => Promise<TripwireMarker>;
-type CwdReader = (pids: number[], signal?: AbortSignal) => Promise<Map<number, string>>;
-type AncestryReader = (pids: number[], signal?: AbortSignal) => Promise<ReadonlySet<number>>;
-
-function sourceKey(sourceInfo: SourceInfo | undefined): string {
-  if (!sourceInfo) return "";
-  return [sourceInfo.source, sourceInfo.scope, sourceInfo.origin, sourceInfo.path].join("\0");
+/**
+ * Bound an awaited operation to the deadline signal even if the underlying
+ * promise never settles (a scanner or fs/metadata call that ignores aborts).
+ * The signal listener is removed on either side, and late results are discarded,
+ * so this never wedges `refreshing` or leaves the caller awaiting forever.
+ */
+function raceDeadline<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => signal.removeEventListener("abort", onAbort);
+    const finish = (settle: () => void) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      settle();
+    };
+    const abortReason = () => (signal.reason instanceof Error ? signal.reason : new DOMException("aborted", "AbortError"));
+    const onAbort = () => finish(() => reject(abortReason()));
+    signal.addEventListener("abort", onAbort, { once: true });
+    if (signal.aborted) onAbort();
+    // Always attach handlers so a later rejection is consumed even when the
+    // signal was already aborted; otherwise it surfaces as an unhandledRejection.
+    promise.then(
+      (value) => finish(() => resolve(value)),
+      (error) => finish(() => reject(error)),
+    );
+  });
 }
 
+type SessionState = {
+  ctx: ExtensionContext;
+  controller: AbortController;
+  timer?: ReturnType<typeof setTimeout>;
+  refreshing: boolean;
+  queued: boolean;
+  sessionId: string;
+  legacyId?: string;
+  projectRoot: string;
+  inventory: Map<string, { entry: TrackedListener; seenAt: number }>;
+};
+
 export class TripwireRuntime {
-  private sessionId = "";
-  private interval: ReturnType<typeof setInterval> | undefined;
-  private refreshTimer: ReturnType<typeof setTimeout> | undefined;
-  private sessionAbortController: AbortController | undefined;
-  private disposed = true;
-  private enabled = false;
-  private bashOwnerSourceKey = "";
-  private refreshInFlight = false;
-  private refreshQueued = false;
-  private sessionGeneration = 0;
-  private projectRoot = "";
-  private readonly defaultScanner: ListenerScanner;
+  private state: SessionState | undefined;
+  private readonly scanner: ListenerScanner;
+  private readonly config: TripwireConfig;
 
-  constructor(
-    private readonly options: {
-      pi: ExtensionAPI;
-      config?: TripwireConfig;
-      scanner?: ListenerScanner;
-      readMarker?: MarkerReader;
-      readCwds?: CwdReader;
-      readAncestry?: AncestryReader;
-    },
-  ) {
-    this.defaultScanner = options.scanner ?? new DefaultListenerScanner(this.config);
-  }
-
-  get config(): TripwireConfig {
-    return this.options.config ?? DEFAULT_CONFIG;
+  constructor(private readonly options: {
+    config?: TripwireConfig;
+    scanner?: ListenerScanner;
+    readMarkers?: typeof readTripwireMarkers;
+    readCwds?: typeof readProcessCwds;
+    now?: () => number;
+  } = {}) {
+    this.config = options.config ?? DEFAULT_CONFIG;
+    this.scanner = options.scanner ?? new DefaultListenerScanner(this.config);
   }
 
   start(ctx: ExtensionContext): void {
-    this.disposed = false;
-    this.enabled = ctx.hasUI;
-    this.bashOwnerSourceKey = "";
-    this.sessionGeneration++;
-    this.sessionAbortController?.abort();
-    this.sessionAbortController = new AbortController();
-    this.sessionId = this.deriveSessionId(ctx);
-    this.projectRoot = this.resolveProjectRoot(ctx);
-    this.refreshQueued = false;
-
-    this.clearInterval();
-    this.clearScheduledRefresh();
-    if (!this.enabled) return;
-
-    this.installBashAttribution(ctx);
-    void this.refresh(ctx);
-    this.interval = setInterval(() => void this.refresh(ctx), this.config.refreshMs);
-    this.interval.unref?.();
+    this.stop();
+    if (!ctx.hasUI) return;
+    let projectRoot = ctx.cwd;
+    try { projectRoot = realpathSync(ctx.cwd); } catch { /* Best-effort root resolution. */ }
+    const legacyId = legacySessionId(ctx.sessionManager.getSessionFile());
+    const state: SessionState = {
+      ctx, projectRoot, controller: new AbortController(), refreshing: false, queued: false,
+      sessionId: ctx.sessionManager.getSessionId(),
+      ...(legacyId ? { legacyId } : {}),
+      inventory: new Map(),
+    };
+    this.state = state;
+    void this.refresh(state);
   }
 
-  stop(ctx: ExtensionContext): void {
-    this.disposed = true;
-    this.enabled = false;
-    this.bashOwnerSourceKey = "";
-    this.sessionGeneration++;
-    this.refreshQueued = false;
-    this.sessionAbortController?.abort();
-    this.sessionAbortController = undefined;
-    this.projectRoot = "";
-
-    this.clearInterval();
-    this.clearScheduledRefresh();
-
-    if (ctx.hasUI) ctx.ui.setStatus(this.config.statusKey, undefined);
-  }
-
-  async onToolCall(event: ToolCallEvent, ctx: ExtensionContext): Promise<void> {
-    if (!this.enabled || event.toolName !== "bash") return;
-    this.scheduleRefresh(ctx);
-  }
-
-  async onToolResult(event: ToolResultEvent, ctx: ExtensionContext): Promise<void> {
-    if (!this.enabled || event.toolName !== "bash") return;
-    this.scheduleRefresh(ctx, 100);
-  }
-
-  private get scanner(): ListenerScanner {
-    return this.defaultScanner;
-  }
-
-  private get readMarker(): MarkerReader {
-    return this.options.readMarker ?? readTripwireMarker;
-  }
-
-  private get readCwds(): CwdReader {
-    return this.options.readCwds ?? ((pids, signal) => readProcessCwds(pids, this.config.scanTimeoutMs, signal));
-  }
-
-  private get readAncestry(): AncestryReader {
-    return this.options.readAncestry ?? ((pids, signal) => readDescendantListeners(pids, process.pid, this.config.scanTimeoutMs, signal));
-  }
-
-  private resolveProjectRoot(ctx: ExtensionContext): string {
+  stop(): void {
+    const state = this.state;
+    this.state = undefined;
+    if (!state) return;
+    state.controller.abort();
+    clearTimeout(state.timer);
     try {
-      return realpathSync(ctx.cwd);
+      state.ctx.ui.setStatus(this.config.statusKey, undefined);
     } catch {
-      return ctx.cwd;
+      // The observer must not let an already-tearing-down UI reject shutdown.
     }
   }
 
-  private async refresh(ctx: ExtensionContext): Promise<void> {
-    if (this.disposed || !this.enabled || !ctx.hasUI) return;
-    if (this.refreshInFlight) {
-      this.refreshQueued = true;
+  onToolCall(event: ToolCallEvent): void {
+    if (event.toolName === "bash" || event.toolName === "powershell") this.schedule(this.config.refreshDebounceMs);
+  }
+
+  onToolResult(event: ToolResultEvent): void {
+    if (event.toolName === "bash" || event.toolName === "powershell") this.schedule(100);
+  }
+
+  private schedule(delay: number): void {
+    const state = this.state;
+    if (!state) return;
+    if (state.refreshing) {
+      state.queued = true;
       return;
     }
+    clearTimeout(state.timer);
+    state.timer = setTimeout(() => void this.refresh(state), delay);
+    state.timer.unref?.();
+  }
 
-    this.refreshInFlight = true;
-    const generation = this.sessionGeneration;
-
+  private async refresh(state: SessionState): Promise<void> {
+    if (this.state !== state) return;
+    state.refreshing = true;
+    state.queued = false;
+    // One deadline covers the entire inventory/metadata pass, not each PID in turn.
+    const signal = AbortSignal.any([state.controller.signal, AbortSignal.timeout(this.config.scanTimeoutMs)]);
     try {
-      let scan: ScanResult;
-      try {
-        scan = this.scanner.scanResult
-          ? await this.scanner.scanResult(this.sessionAbortController?.signal)
-          : { listeners: await this.scanner.scan(this.sessionAbortController?.signal), ok: true };
-      } catch {
-        return;
-      }
-      if (!scan.ok) return;
-
-      const listeners = scan.listeners.filter((listener) => isLocalHost(listener.host));
-      const pids = [...new Set(listeners.map((listener) => listener.pid))];
-      const signal = this.sessionAbortController?.signal;
-      const ancestry = this.bashAttributionIsActive()
-        ? Promise.resolve()
-            .then(() => this.readAncestry(pids, signal))
-            .catch(() => new Set<number>())
-        : Promise.resolve(new Set<number>());
-      const [markerEntries, ancestryPids] = await Promise.all([
-        Promise.all(
-          pids.map(
-            async (pid): Promise<[number, TripwireMarker]> => {
-              try {
-                return [pid, await this.readMarker(pid, signal)];
-              } catch {
-                return [pid, {}];
-              }
-            },
-          ),
-        ),
-        ancestry,
-      ]);
-      const markers = new Map(markerEntries);
-
-      if (this.disposed || generation !== this.sessionGeneration) return;
-
-      let cwds: Map<number, string> | undefined;
-      if (this.config.includeProjectListeners && this.projectRoot) {
-        const unattributedPids = pids.filter((pid) => {
-          const marker = markers.get(pid);
-          return !(marker?.session === this.sessionId && marker.actor === "agent") && !ancestryPids.has(pid);
+      const scan = await raceDeadline(this.scanner.scan(signal), signal);
+      signal.throwIfAborted();
+      if (scan.status === "complete" || scan.status === "partial") {
+        const listeners = scan.listeners.filter((listener) => isLocalHost(listener.host));
+        const pids = [...new Set(listeners.map((listener) => listener.pid))];
+        const markers = await raceDeadline((this.options.readMarkers ?? readTripwireMarkers)(pids, signal), signal)
+          .catch(() => new Map());
+        signal.throwIfAborted();
+        const unattributed = pids.filter((pid) => !isCurrentSession(markers.get(pid), state.sessionId, state.legacyId));
+        const cwds = this.config.includeProjectListeners && unattributed.length
+          ? await raceDeadline((this.options.readCwds ?? readProcessCwds)(unattributed, signal), signal)
+            .catch(() => new Map())
+          : new Map<number, string>();
+        signal.throwIfAborted();
+        const tracked = classifyListeners({
+          ...this.config, ...state, listeners, markers, cwds,
         });
-        if (unattributedPids.length > 0) {
-          try {
-            cwds = await this.readCwds(unattributedPids, signal);
-          } catch {
-            cwds = new Map();
-          }
-        }
-        if (this.disposed || generation !== this.sessionGeneration) return;
+        if (scan.status === "complete") state.inventory.clear();
+        const now = (this.options.now ?? Date.now)();
+        for (const entry of tracked) state.inventory.set(`${entry.label}:${entry.port}`, { entry, seenAt: now });
       }
-
-      const tracked = classifyListeners({
-        listeners,
-        markers,
-        ancestryPids,
-        sessionId: this.sessionId,
-        projectRoot: this.projectRoot,
-        ...(cwds ? { cwds } : {}),
-        includeProjectListeners: this.config.includeProjectListeners,
-        includeExternalListeners: this.config.includeExternalListeners,
-      });
-      ctx.ui.setStatus(this.config.statusKey, formatFooterStatus(tracked, ctx.ui.theme, this.config));
+    } catch {
+      // Failed/expired reads preserve recent observations, never stale session work.
     } finally {
-      this.refreshInFlight = false;
-      if (this.refreshQueued && !this.disposed && this.enabled && generation === this.sessionGeneration) {
-        this.refreshQueued = false;
-        this.scheduleRefresh(ctx, 0);
+      state.refreshing = false;
+      if (this.state === state) {
+        const now = (this.options.now ?? Date.now)();
+        for (const [key, item] of state.inventory) {
+          if (now - item.seenAt >= this.config.staleAfterMs) state.inventory.delete(key);
+        }
+        const entries = [...state.inventory.values()].map((item) => item.entry).sort(compareListeners);
+        try {
+          state.ctx.ui.setStatus(this.config.statusKey, formatFooterStatus(entries, state.ctx.ui.theme, this.config));
+        } catch {
+          // The observer must not reject a background task if the UI is tearing down.
+        } finally {
+          this.schedule(state.queued ? 0 : this.config.refreshMs);
+        }
       }
     }
-  }
-
-  private installBashAttribution(ctx: ExtensionContext): void {
-    if (!this.activeBashIsBuiltin()) return;
-
-    const bashTool = createBashTool(ctx.cwd, {
-      spawnHook: ({ command, cwd, env }) => ({
-        command,
-        cwd,
-        env: {
-          ...env,
-          [TRIPWIRE_ENV.session]: this.sessionId,
-          [TRIPWIRE_ENV.actor]: "agent",
-        },
-      }),
-    });
-
-    this.options.pi.registerTool({
-      ...bashTool,
-      execute: async (toolCallId, params, signal, onUpdate, _ctx) =>
-        bashTool.execute(toolCallId, params, signal, onUpdate),
-    });
-    this.bashOwnerSourceKey = sourceKey(this.activeBashSourceInfo());
-  }
-
-  private bashAttributionIsActive(): boolean {
-    return Boolean(this.bashOwnerSourceKey) && sourceKey(this.activeBashSourceInfo()) === this.bashOwnerSourceKey;
-  }
-
-  private activeBashIsBuiltin(): boolean {
-    return this.activeBashSourceInfo()?.source === "builtin";
-  }
-
-  private activeBashSourceInfo(): SourceInfo | undefined {
-    return this.options.pi.getAllTools().find((tool) => tool.name === "bash")?.sourceInfo;
-  }
-
-  private deriveSessionId(ctx: ExtensionContext): string {
-    const sessionFile = ctx.sessionManager.getSessionFile();
-    return deriveTripwireSessionId({
-      ...(sessionFile ? { sessionFile } : {}),
-      cwd: ctx.cwd,
-    });
-  }
-
-  private clearInterval(): void {
-    if (!this.interval) return;
-    clearInterval(this.interval);
-    this.interval = undefined;
-  }
-
-  private clearScheduledRefresh(): void {
-    if (!this.refreshTimer) return;
-    clearTimeout(this.refreshTimer);
-    this.refreshTimer = undefined;
-  }
-
-  private scheduleRefresh(ctx: ExtensionContext, delayMs = this.config.refreshDebounceMs): void {
-    if (this.disposed || !this.enabled) return;
-    if (this.refreshInFlight) {
-      this.refreshQueued = true;
-      return;
-    }
-
-    this.clearScheduledRefresh();
-    this.refreshTimer = setTimeout(() => {
-      this.refreshTimer = undefined;
-      void this.refresh(ctx);
-    }, delayMs);
-    this.refreshTimer.unref?.();
   }
 }
