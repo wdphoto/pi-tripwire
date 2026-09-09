@@ -18,9 +18,11 @@ Labels stay compact (`hugo:1313`). Provenance is communicated by color only:
 
 ## Session checkpoint
 
-Version 0.0.8 is prepared as a cleanup and correctness release; npm publication and the matching GitHub tag/release are pending. Version 0.0.7 remains the last published release. It removes the bash-tool replacement and Pi-wide ancestry entirely and drives all attribution from Pi's native `PI_SESSION_ID` process environment, which the real built-in agent bash/powershell injects for agent-spawned commands (user `!`/`!!` commands are not tagged by Pi, though children may inherit the environment from the parent Pi process). Configured shell/prefix and the execution context are left untouched.
+Version 0.0.8 is published on npm and GitHub as a cleanup and correctness release. The matching `v0.0.8` tag points to release commit `800b108`; both distribution paths are verified. It removes the bash-tool replacement and Pi-wide ancestry entirely and drives all attribution from Pi's native `PI_SESSION_ID` process environment, which the real built-in agent bash/powershell injects for agent-spawned commands (user `!`/`!!` commands are not tagged by Pi, though children may inherit the environment from the parent Pi process). Configured shell/prefix and the execution context are left untouched.
 
 Validated locally on macOS (Node 26.8.1, installed Pi 0.84.1): 62 unit tests pass (5 opt-in integration tests skipped in the unit run), all 6 tests in the integration suite pass (bash builtin preservation, owned-listener accent + untagged dim, reload survival, new-session no-leak, shutdown clearing, port-reporter and cleanup regressions), TypeScript passes, and the production audit reports zero vulnerabilities. `npm pack --dry-run`, `git diff --check`, and GitHub Actions (macOS + Linux `npm run check`; real integration smoke on macOS) are the release gates.
+
+Release CI passed on macOS and Linux with Node 22.19.0, including the real-host integration suite on macOS: [run 34381621561](https://github.com/wdphoto/pi-tripwire/actions/runs/34381621561).
 
 ## Current baseline
 
