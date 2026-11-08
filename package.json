@@ -38,7 +38,8 @@
     "test": "tsx --test \"extensions/tripwire/**/*.test.ts\"",
     "integration": "TRIPWIRE_INTEGRATION=1 tsx --test \"extensions/tripwire/integration.test.ts\"",
     "typecheck": "tsc --noEmit",
-    "check": "npm test && npm run typecheck && npm audit --omit=dev --ignore-scripts"
+    "check": "npm test && npm run typecheck && npm audit --omit=dev --ignore-scripts",
+    "verify": "npm run check && npm run integration && npm pack --dry-run && git diff --check"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",

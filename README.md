@@ -72,6 +72,21 @@ pi install -l /path/to/pi-tripwire
 
 After editing the local checkout, run `/reload` in Pi.
 
+## Local development and validation
+
+Validation is managed locally by this project; GitHub Actions is disabled and no hosted CI workflow is maintained.
+
+From the checkout, install dependencies and run the full local verification:
+
+```sh
+npm ci --ignore-scripts
+npm run verify
+```
+
+`npm run verify` runs unit tests, TypeScript checks, the production dependency audit, the real-host integration suite, an npm package dry-run, and Git whitespace checks. The integration suite starts temporary localhost listeners, cleans them up, and makes no model API calls. The dependency audit contacts the npm registry.
+
+Use `npm run check` for the shorter tests/typecheck/audit pass, or `npm run integration` for the integration suite alone. Run the full verification before committing or releasing; publishing remains a manual step.
+
 ## Compatibility
 
 This revision is checked against Pi 0.84.1 and Node.js 22.19 or newer. macOS uses `lsof`; Linux combines `lsof` and `ss` results when available. Windows listener discovery is not yet supported. Process visibility and attribution remain subject to operating-system permissions; especially, reading a process's environment is best-effort on macOS and can be limited by permissions.

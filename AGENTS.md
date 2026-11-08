@@ -81,8 +81,9 @@ extensions/
 
 - TypeScript, dependency-light. Use Node built-ins and Pi-provided packages unless a dependency earns its keep.
 - Follow Pi package guidance for bundled core packages: keep `@earendil-works/pi-coding-agent` as a `"*"` peer/dev dependency, do not bundle it, and keep `package-lock.json` refreshed so local typechecks exercise the current Pi API.
-- Before committing/releasing run `npm run check`.
+- Before committing/releasing run `npm run verify`, the project-owned local release gate: `npm run check`, the real-host integration suite, `npm pack --dry-run`, and `git diff --check`.
 - `npm run check` runs tests, TypeScript typecheck, and a production audit with lifecycle scripts disabled (`npm audit --omit=dev --ignore-scripts`).
+- Keep GitHub Actions disabled and do not add hosted CI workflows. Validation is managed locally by this project; publishing remains manual.
 - Maintain both distribution paths going forward: GitHub installs (`pi install git:github.com/wdphoto/pi-tripwire`) and npm installs (`pi install npm:pi-tripwire`) should stay valid.
 - For releases, keep GitHub and npm in sync: update `version`, README install examples, package metadata/files, publish npm, tag/push the matching GitHub release/tag, and verify with `npm view pi-tripwire version` plus a GitHub install reference.
 - Pi does not require a special lint/test command for packages; our repo owns its release gate.

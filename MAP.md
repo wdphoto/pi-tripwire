@@ -20,9 +20,9 @@ Labels stay compact (`hugo:1313`). Provenance is communicated by color only:
 
 Version 0.0.8 is published on npm and GitHub as a cleanup and correctness release. The matching `v0.0.8` tag points to release commit `800b108`; both distribution paths are verified. It removes the bash-tool replacement and Pi-wide ancestry entirely and drives all attribution from Pi's native `PI_SESSION_ID` process environment, which the real built-in agent bash/powershell injects for agent-spawned commands (user `!`/`!!` commands are not tagged by Pi, though children may inherit the environment from the parent Pi process). Configured shell/prefix and the execution context are left untouched.
 
-Validated locally on macOS (Node 26.8.1, installed Pi 0.84.1): 62 unit tests pass (5 opt-in integration tests skipped in the unit run), all 6 tests in the integration suite pass (bash builtin preservation, owned-listener accent + untagged dim, reload survival, new-session no-leak, shutdown clearing, port-reporter and cleanup regressions), TypeScript passes, and the production audit reports zero vulnerabilities. `npm pack --dry-run`, `git diff --check`, and GitHub Actions (macOS + Linux `npm run check`; real integration smoke on macOS) are the release gates.
+The 0.0.8 release was validated locally on macOS (Node 26.8.1, installed Pi 0.84.1): 62 unit tests passed (5 opt-in integration tests skipped in the unit run), all 6 tests in the integration suite passed (bash builtin preservation, owned-listener accent + untagged dim, reload survival, new-session no-leak, shutdown clearing, port-reporter and cleanup regressions), TypeScript passed, and the production audit reported zero vulnerabilities.
 
-Release CI passed on macOS and Linux with Node 22.19.0, including the real-host integration suite on macOS: [run 34381621561](https://github.com/wdphoto/pi-tripwire/actions/runs/34381621561).
+Validation is now local-only. `npm run verify` is the project-owned release gate: unit tests, TypeScript checks, production dependency audit, real-host integration, `npm pack --dry-run`, and `git diff --check`. GitHub Actions is disabled and the hosted workflow has been removed; publishing remains manual.
 
 ## Current baseline
 
@@ -82,7 +82,7 @@ Known baseline limitations:
 - [ ] Harden IPv4, IPv6, wildcard, loopback, IPv4-mapped IPv6, and platform-specific address parsing (partial coverage already in `address.test.ts`).
 - [ ] Normalize cwd paths across macOS aliases, symlinks, case-insensitive filesystems, containers, and exited processes (realpath canonicalization + disappearing-path tests done).
 - [ ] Reduce duplicate macOS subprocess work where listener and cwd queries can be combined.
-- [ ] Consider enabling the real integration smoke in Linux CI too, now that the real adapters (`ss`, `/proc`) are exercised by unit tests.
+- [ ] Run the real integration smoke on a local Linux host too, now that the real adapters (`ss`, `/proc`) are exercised by unit tests.
 
 **Exit criteria:** each supported OS has a tested adapter, graceful capability degradation, and no POSIX assumptions in shared classification/runtime code.
 
@@ -94,12 +94,12 @@ Known baseline limitations:
 
 **Exit criteria:** false positives are controllable, terminal behavior is safe, and diagnostics do not expose sensitive process environments or full commands to LLM context.
 
-### 5. CI, release, and compatibility
+### 5. Local validation, release, and compatibility
 
-- [x] Configure macOS and Linux CI for `npm run check` and `npm pack --dry-run`, plus the real integration smoke on macOS.
+- [x] Remove hosted GitHub CI and disable GitHub Actions; retain tests and integration coverage for local use.
 - [ ] Check in real output fixtures for listener, cwd, process-tree, permission, and disappearing-process cases.
 - [x] Keep Pi core peer/dev dependency ranges at `"*"` and lock the development install to the current API.
-- [x] Make `npm run check` and `npm pack --dry-run` CI release gates.
+- [x] Make `npm run verify` the local release gate, including checks, real-host integration, package dry-run, and whitespace validation.
 
 **Exit criteria:** releases are reproducible, package contents are intentional, and supported Pi/API versions are documented.
 
@@ -158,7 +158,7 @@ For each milestone:
 1. Review the relevant code and tests before editing.
 2. Implement one narrowly scoped item.
 3. Add or update focused tests.
-4. Run `npm run check` and any platform-specific smoke test.
+4. Run `npm run verify` and any additional platform-specific smoke test.
 5. Update MAP.md status.
 6. Make one focused commit.
 
